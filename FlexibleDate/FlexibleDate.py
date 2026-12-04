@@ -1,10 +1,11 @@
 from statistics import median
 from pydantic import BaseModel, field_validator
-from typing import Optional, Literal, ClassVar
+from typing import Optional, Literal, ClassVar, NamedTuple
 from unidecode import unidecode
 from dateutil.parser import parse, ParserError
 from datetime import datetime
 from collections import Counter
+from functools import lru_cache
 from edtf import parse_edtf
 from enum import Enum
 import re
@@ -339,10 +340,7 @@ class FlexibleDate(BaseModel):
             cleaned_date = re.sub(r'^/', '', cleaned_date)
             cleaned_date = re.sub(r'/$', '', cleaned_date)
             
-            edtf_obj = parse_edtf(cleaned_date)
-            
-            lower_date = edtf_obj.lower_strict()
-            upper_date = edtf_obj.upper_strict() if '/' in cleaned_date else None
+            lower_date, upper_date = _parse_edtf_bounds(cleaned_date)
 
             cleaned_parts = [x for x in cleaned_date.split('-') if x != '']
 
@@ -469,6 +467,93 @@ def _choose_most_resonable_value(values: list[Optional[int]]) -> int | None:
                 confidence += 1.2 * (other_count / total_count) / (1 + abs(value - other_value))
         scores[value] = confidence
     return max(scores, key=scores.get)
+
+class _DateBound(NamedTuple):
+    """Lightweight stand-in for the struct_time values returned by edtf."""
+    tm_year: int
+    tm_mon: int
+    tm_mday: int
+
+_SIMPLE_EDTF_DATE = re.compile(r'(-?\d{4})(?:-(\d{2})(?:-(\d{2}))?)?')
+_NON_EDTF_CHAR = re.compile(r'[^0-9XYESTZ\-/.,:?~%\[\]{}+\s]')
+_MAX_DAY_IN_MONTH = {2: 29, 4: 30, 6: 30, 9: 30, 11: 30}
+
+def _days_in_month(year:int, month:int) -> int:
+    """Returns the number of days in a month using the proleptic Gregorian calendar.
+
+    Args:
+        year: year
+        month: month
+
+    Returns:
+        the number of days in a month using the proleptic Gregorian calendar.
+    """
+    if month == 2:
+        return 29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28
+    return _MAX_DAY_IN_MONTH.get(month, 31)
+
+def _parse_simple_edtf_bounds(part:str) -> tuple[_DateBound, _DateBound] | None:
+    """Parses a level 0 EDTF date (YYYY, YYYY-MM, YYYY-MM-DD) into its lower and upper bounds.
+
+    Args:
+        part (str): a single EDTF date (not an interval)
+
+    Returns:
+        tuple[_DateBound, _DateBound] | None: the lower and upper bounds, or None if the
+            string is not a simple date and should be handled by the full edtf parser
+    """
+    match = _SIMPLE_EDTF_DATE.fullmatch(part)
+    if match is None:
+        return None
+    year_str, month_str, day_str = match.groups()
+    if year_str == '-0000':
+        return None
+    year = int(year_str)
+    if month_str is None:
+        return _DateBound(year, 1, 1), _DateBound(year, 12, 31)
+    month = int(month_str)
+    if not 1 <= month <= 12:
+        return None
+    if day_str is None:
+        return _DateBound(year, month, 1), _DateBound(year, month, _days_in_month(year, month))
+    day = int(day_str)
+    # edtf allows Feb 29 in any year, so validate against the max days instead of the calendar
+    if not 1 <= day <= _MAX_DAY_IN_MONTH.get(month, 31):
+        return None
+    return _DateBound(year, month, day), _DateBound(year, month, day)
+
+@lru_cache(maxsize=4096)
+def _parse_edtf_bounds(cleaned_date:str) -> tuple[_DateBound, _DateBound | None]:
+    """Gets the strict lower bound (and the upper bound for intervals) of an EDTF string.
+    Simple dates and intervals are parsed directly since edtf's pyparsing grammar is slow;
+    everything else falls back to edtf.
+
+    Args:
+        cleaned_date (str): the EDTF string with modifiers, times, durations and repetitions removed
+
+    Raises:
+        ValueError, EDTFParseException: raised if the string is not valid EDTF
+
+    Returns:
+        tuple[_DateBound, _DateBound | None]: the lower bound and, for intervals, the upper bound
+    """
+    parts = cleaned_date.split('/')
+    if len(parts) <= 2:
+        bounds = [_parse_simple_edtf_bounds(part) for part in parts]
+        if None not in bounds:
+            lower_date = bounds[0][0]
+            upper_date = bounds[-1][1] if len(parts) == 2 else None
+            return lower_date, upper_date
+
+    # Reject free text early since a failed edtf parse is nearly as slow as a successful one
+    # (whitespace is allowed because pyparsing skips it between tokens)
+    if '^' not in cleaned_date and _NON_EDTF_CHAR.search(cleaned_date):
+        raise ValueError('contains characters not allowed in EDTF')
+
+    edtf_obj = parse_edtf(cleaned_date)
+    lower_date = _DateBound(*edtf_obj.lower_strict()[:3])
+    upper_date = _DateBound(*edtf_obj.upper_strict()[:3]) if '/' in cleaned_date else None
+    return lower_date, upper_date
 
 def _is_year_range(start_part:str, end_part:str, lower_date:datetime, upper_date:datetime) -> bool:
     """Checks if the date is a year range.
