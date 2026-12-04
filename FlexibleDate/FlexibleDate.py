@@ -479,7 +479,15 @@ _NON_EDTF_CHAR = re.compile(r'[^0-9XYESTZ\-/.,:?~%\[\]{}+\s]')
 _MAX_DAY_IN_MONTH = {2: 29, 4: 30, 6: 30, 9: 30, 11: 30}
 
 def _days_in_month(year:int, month:int) -> int:
-    """Returns the number of days in a month using the proleptic Gregorian calendar."""
+    """Returns the number of days in a month using the proleptic Gregorian calendar.
+
+    Args:
+        year: year
+        month: month
+
+    Returns:
+        the number of days in a month using the proleptic Gregorian calendar.
+    """
     if month == 2:
         return 29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28
     return _MAX_DAY_IN_MONTH.get(month, 31)
