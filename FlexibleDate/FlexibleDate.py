@@ -477,6 +477,21 @@ class _DateBound(NamedTuple):
 _SIMPLE_EDTF_DATE = re.compile(r'(-?\d{4})(?:-(\d{2})(?:-(\d{2}))?)?')
 _NON_EDTF_CHAR = re.compile(r'[^0-9XYESTZ\-/.,:?~%\[\]{}+\s]')
 _MAX_DAY_IN_MONTH = {2: 29, 4: 30, 6: 30, 9: 30, 11: 30}
+_NUMERIC_ONLY = re.compile(r'[0-9\-/ .]+')
+_PLAUSIBLE_NUMERIC_EDTF_PART = re.compile(r'-?[0-9]{4}(?:-[0-9]{2}){0,2}')
+
+def _is_plausible_numeric_edtf_part(part:str) -> bool:
+    """Checks whether one side of a '/' in a digits-only string could be valid EDTF.
+
+    Args:
+        part (str): one side of an interval (or the whole string if it isn't an interval)
+
+    Returns:
+        bool: True for YYYY, YYYY-MM, YYYY-MM-DD (optionally negative), or an open end ('' or '..'),
+            ignoring whitespace
+    """
+    part = ''.join(part.split())  # edtf skips whitespace between tokens, e.g. '1850 - 21'
+    return part in ('', '..') or _PLAUSIBLE_NUMERIC_EDTF_PART.fullmatch(part) is not None
 
 def _days_in_month(year:int, month:int) -> int:
     """Returns the number of days in a month using the proleptic Gregorian calendar.
@@ -576,6 +591,9 @@ def _parse_edtf_bounds(cleaned_date:str) -> tuple[_DateBound, _DateBound | None]
             lower_date = bounds[0][0]
             upper_date = bounds[-1][1] if len(parts) == 2 else None
             return lower_date, upper_date
+
+    if _NUMERIC_ONLY.fullmatch(cleaned_date) and not all(_is_plausible_numeric_edtf_part(part) for part in parts):
+        raise ValueError('not a valid EDTF date')
 
     # Reject free text early since a failed edtf parse is nearly as slow as a successful one
     # (whitespace is allowed because pyparsing skips it between tokens)
@@ -724,6 +742,8 @@ def _clean_date(date:str) -> str:
     date = ' '.join(date.split())
     return date
 
+_UNPARSED_DATE = parse('1-1-0001')  # returned when nothing can be parsed (datetimes are immutable)
+
 def _parse_with_date_util(date:str) -> tuple[datetime, int]:
     """Tries to parse with dateutil.
 
@@ -733,7 +753,7 @@ def _parse_with_date_util(date:str) -> tuple[datetime, int]:
     Returns:
         tuple[datetime, int]: the parsed date, and the number of useful fields in the parsed date
     """    
-    parsed_date = parse('1-1-0001')
+    parsed_date = _UNPARSED_DATE
     num_fields = 0
     try:
         date = date.strip()
