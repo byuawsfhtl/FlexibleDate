@@ -385,6 +385,10 @@ class FlexibleDate(BaseModel):
         if likely_date is None or likely_date.strip() == "":
             return FlexibleDate(likely_day=None, likely_month=None, likely_year=None, modifier=None)
 
+        fast_date = _parse_common_text_date(likely_date)
+        if fast_date is not None:
+            return fast_date
+
         try:
             return FlexibleDate.create_flexible_date_from_formal_date(likely_date)
         except ValueError:
@@ -413,6 +417,52 @@ class FlexibleDate(BaseModel):
         except:
             fd = FlexibleDate(likely_day=None, likely_month=None, likely_year=None, modifier=None)
         return fd
+
+_MONTH_NUMBERS = {
+    name: number
+    for number, full_name in enumerate(
+        ['january', 'february', 'march', 'april', 'may', 'june', 'july',
+         'august', 'september', 'october', 'november', 'december'], start=1)
+    for name in (full_name, full_name[:3])
+}
+_MONTH_NUMBERS['sept'] = 9
+_DAY_MONTH_YEAR = re.compile(r'(\d{1,2}) ([a-z]{3,9})\.? (\d{4})')
+_MONTH_DAY_YEAR = re.compile(r'([a-z]{3,9})\.? (\d{1,2}),? (\d{4})')
+_MONTH_YEAR = re.compile(r'([a-z]{3,9})\.?,? (\d{4})')
+_UPPERCASE_AFTER_FIRST = re.compile(r'[A-Za-z][A-Z]')
+
+def _parse_common_text_date(text: str) -> 'FlexibleDate | None':
+    """Parses the most common written date shapes without the slow generic pipeline:
+    "12 Mar 1850", "Mar 12, 1850" and "March 1850" (any case, 3-letter or full month name).
+    Anything else, or anything that isn't a valid calendar date, returns None so the caller
+    falls back to the full parser.
+
+    Args:
+        text (str): the date string
+
+    Returns:
+        FlexibleDate | None: the parsed date, or None if the text is not one of these shapes
+    """
+    if _UPPERCASE_AFTER_FIRST.search(text):
+        return None
+    normalized = ' '.join(text.lower().split())
+    match = _DAY_MONTH_YEAR.fullmatch(normalized)
+    if match:
+        day, month, year = int(match.group(1)), _MONTH_NUMBERS.get(match.group(2)), int(match.group(3))
+    elif (match := _MONTH_DAY_YEAR.fullmatch(normalized)):
+        month, day, year = _MONTH_NUMBERS.get(match.group(1)), int(match.group(2)), int(match.group(3))
+    elif (match := _MONTH_YEAR.fullmatch(normalized)):
+        month, day, year = _MONTH_NUMBERS.get(match.group(1)), None, int(match.group(2))
+    else:
+        return None
+    if month is None or year < 1000 or year == 9999: 
+        return None
+    if day is not None and not 1 <= day <= _days_in_month(year, month):
+        return None
+    try:
+        return FlexibleDate(likely_year=year, likely_month=month, likely_day=day)
+    except Exception:
+        return None
 
 def _get_modifier(date: str) -> FlexibleDate.DateModifier | None:
     """Parses the beginning of a string for a possible date modifier.
