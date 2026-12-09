@@ -340,7 +340,7 @@ class FlexibleDate(BaseModel):
             cleaned_date = re.sub(r'^/', '', cleaned_date)
             cleaned_date = re.sub(r'/$', '', cleaned_date)
             
-            lower_date, upper_date = _parse_edtf_bounds(cleaned_date)
+            lower_date, upper_date = _parse_edtf_bounds_or_raise(cleaned_date)
 
             cleaned_parts = [x for x in cleaned_date.split('-') if x != '']
 
@@ -523,6 +523,38 @@ def _parse_simple_edtf_bounds(part:str) -> tuple[_DateBound, _DateBound] | None:
     return _DateBound(year, month, day), _DateBound(year, month, day)
 
 @lru_cache(maxsize=4096)
+def _parse_edtf_bounds_cached(cleaned_date:str) -> tuple[tuple[_DateBound, _DateBound | None] | None, str]:
+    """Caches _parse_edtf_bounds results, including failures. lru_cache does not cache
+    exceptions, and failed edtf parses are the slowest, so failures are stored as messages.
+
+    Args:
+        cleaned_date (str): the EDTF string with modifiers, times, durations and repetitions removed
+
+    Returns:
+        (bounds, "") on success, or (None, error message) on failure
+    """
+    try:
+        return _parse_edtf_bounds(cleaned_date), ""
+    except Exception as e:
+        return None, str(e)
+
+def _parse_edtf_bounds_or_raise(cleaned_date:str) -> tuple[_DateBound, _DateBound | None]:
+    """Cached version of _parse_edtf_bounds that raises ValueError with the original message on failure.
+
+    Args:
+        cleaned_date (str): the EDTF string with modifiers, times, durations and repetitions removed
+
+    Raises:
+        ValueError: if the string is not valid EDTF
+
+    Returns:
+        tuple[_DateBound, _DateBound | None]: the lower bound and, for intervals, the upper bound
+    """
+    bounds, error = _parse_edtf_bounds_cached(cleaned_date)
+    if bounds is None:
+        raise ValueError(error)
+    return bounds
+
 def _parse_edtf_bounds(cleaned_date:str) -> tuple[_DateBound, _DateBound | None]:
     """Gets the strict lower bound (and the upper bound for intervals) of an EDTF string.
     Simple dates and intervals are parsed directly since edtf's pyparsing grammar is slow;
