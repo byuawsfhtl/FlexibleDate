@@ -340,7 +340,7 @@ class FlexibleDate(BaseModel):
             cleaned_date = re.sub(r'^/', '', cleaned_date)
             cleaned_date = re.sub(r'/$', '', cleaned_date)
             
-            lower_date, upper_date = _parse_edtf_bounds(cleaned_date)
+            lower_date, upper_date = _parse_edtf_bounds_or_raise(cleaned_date)
 
             cleaned_parts = [x for x in cleaned_date.split('-') if x != '']
 
@@ -385,6 +385,10 @@ class FlexibleDate(BaseModel):
         if likely_date is None or likely_date.strip() == "":
             return FlexibleDate(likely_day=None, likely_month=None, likely_year=None, modifier=None)
 
+        fast_date = _parse_common_text_date(likely_date)
+        if fast_date is not None:
+            return fast_date
+
         try:
             return FlexibleDate.create_flexible_date_from_formal_date(likely_date)
         except ValueError:
@@ -413,6 +417,52 @@ class FlexibleDate(BaseModel):
         except:
             fd = FlexibleDate(likely_day=None, likely_month=None, likely_year=None, modifier=None)
         return fd
+
+_MONTH_NUMBERS = {
+    name: number
+    for number, full_name in enumerate(
+        ['january', 'february', 'march', 'april', 'may', 'june', 'july',
+         'august', 'september', 'october', 'november', 'december'], start=1)
+    for name in (full_name, full_name[:3])
+}
+_MONTH_NUMBERS['sept'] = 9
+_DAY_MONTH_YEAR = re.compile(r'(\d{1,2}) ([a-z]{3,9})\.? (\d{4})')
+_MONTH_DAY_YEAR = re.compile(r'([a-z]{3,9})\.? (\d{1,2}),? (\d{4})')
+_MONTH_YEAR = re.compile(r'([a-z]{3,9})\.?,? (\d{4})')
+_UPPERCASE_AFTER_FIRST = re.compile(r'[A-Za-z][A-Z]')
+
+def _parse_common_text_date(text: str) -> 'FlexibleDate | None':
+    """Parses the most common written date shapes without the slow generic pipeline:
+    "12 Mar 1850", "Mar 12, 1850" and "March 1850" (any case, 3-letter or full month name).
+    Anything else, or anything that isn't a valid calendar date, returns None so the caller
+    falls back to the full parser.
+
+    Args:
+        text (str): the date string
+
+    Returns:
+        FlexibleDate | None: the parsed date, or None if the text is not one of these shapes
+    """
+    if _UPPERCASE_AFTER_FIRST.search(text):
+        return None
+    normalized = ' '.join(text.lower().split())
+    match = _DAY_MONTH_YEAR.fullmatch(normalized)
+    if match:
+        day, month, year = int(match.group(1)), _MONTH_NUMBERS.get(match.group(2)), int(match.group(3))
+    elif (match := _MONTH_DAY_YEAR.fullmatch(normalized)):
+        month, day, year = _MONTH_NUMBERS.get(match.group(1)), int(match.group(2)), int(match.group(3))
+    elif (match := _MONTH_YEAR.fullmatch(normalized)):
+        month, day, year = _MONTH_NUMBERS.get(match.group(1)), None, int(match.group(2))
+    else:
+        return None
+    if month is None or year < 1000 or year == 9999: 
+        return None
+    if day is not None and not 1 <= day <= _days_in_month(year, month):
+        return None
+    try:
+        return FlexibleDate(likely_year=year, likely_month=month, likely_day=day)
+    except Exception:
+        return None
 
 def _get_modifier(date: str) -> FlexibleDate.DateModifier | None:
     """Parses the beginning of a string for a possible date modifier.
@@ -477,6 +527,21 @@ class _DateBound(NamedTuple):
 _SIMPLE_EDTF_DATE = re.compile(r'(-?\d{4})(?:-(\d{2})(?:-(\d{2}))?)?')
 _NON_EDTF_CHAR = re.compile(r'[^0-9XYESTZ\-/.,:?~%\[\]{}+\s]')
 _MAX_DAY_IN_MONTH = {2: 29, 4: 30, 6: 30, 9: 30, 11: 30}
+_NUMERIC_ONLY = re.compile(r'[0-9\-/ .]+')
+_PLAUSIBLE_NUMERIC_EDTF_PART = re.compile(r'-?[0-9]{4}(?:-[0-9]{2}){0,2}')
+
+def _is_plausible_numeric_edtf_part(part:str) -> bool:
+    """Checks whether one side of a '/' in a digits-only string could be valid EDTF.
+
+    Args:
+        part (str): one side of an interval (or the whole string if it isn't an interval)
+
+    Returns:
+        bool: True for YYYY, YYYY-MM, YYYY-MM-DD (optionally negative), or an open end ('' or '..'),
+            ignoring whitespace
+    """
+    part = ''.join(part.split())  # edtf skips whitespace between tokens, e.g. '1850 - 21'
+    return part in ('', '..') or _PLAUSIBLE_NUMERIC_EDTF_PART.fullmatch(part) is not None
 
 def _days_in_month(year:int, month:int) -> int:
     """Returns the number of days in a month using the proleptic Gregorian calendar.
@@ -523,6 +588,38 @@ def _parse_simple_edtf_bounds(part:str) -> tuple[_DateBound, _DateBound] | None:
     return _DateBound(year, month, day), _DateBound(year, month, day)
 
 @lru_cache(maxsize=4096)
+def _parse_edtf_bounds_cached(cleaned_date:str) -> tuple[tuple[_DateBound, _DateBound | None] | None, str]:
+    """Caches _parse_edtf_bounds results, including failures. lru_cache does not cache
+    exceptions, and failed edtf parses are the slowest, so failures are stored as messages.
+
+    Args:
+        cleaned_date (str): the EDTF string with modifiers, times, durations and repetitions removed
+
+    Returns:
+        (bounds, "") on success, or (None, error message) on failure
+    """
+    try:
+        return _parse_edtf_bounds(cleaned_date), ""
+    except Exception as e:
+        return None, str(e)
+
+def _parse_edtf_bounds_or_raise(cleaned_date:str) -> tuple[_DateBound, _DateBound | None]:
+    """Cached version of _parse_edtf_bounds that raises ValueError with the original message on failure.
+
+    Args:
+        cleaned_date (str): the EDTF string with modifiers, times, durations and repetitions removed
+
+    Raises:
+        ValueError: if the string is not valid EDTF
+
+    Returns:
+        tuple[_DateBound, _DateBound | None]: the lower bound and, for intervals, the upper bound
+    """
+    bounds, error = _parse_edtf_bounds_cached(cleaned_date)
+    if bounds is None:
+        raise ValueError(error)
+    return bounds
+
 def _parse_edtf_bounds(cleaned_date:str) -> tuple[_DateBound, _DateBound | None]:
     """Gets the strict lower bound (and the upper bound for intervals) of an EDTF string.
     Simple dates and intervals are parsed directly since edtf's pyparsing grammar is slow;
@@ -544,6 +641,9 @@ def _parse_edtf_bounds(cleaned_date:str) -> tuple[_DateBound, _DateBound | None]
             lower_date = bounds[0][0]
             upper_date = bounds[-1][1] if len(parts) == 2 else None
             return lower_date, upper_date
+
+    if _NUMERIC_ONLY.fullmatch(cleaned_date) and not all(_is_plausible_numeric_edtf_part(part) for part in parts):
+        raise ValueError('not a valid EDTF date')
 
     # Reject free text early since a failed edtf parse is nearly as slow as a successful one
     # (whitespace is allowed because pyparsing skips it between tokens)
@@ -692,6 +792,8 @@ def _clean_date(date:str) -> str:
     date = ' '.join(date.split())
     return date
 
+_UNPARSED_DATE = parse('1-1-0001')  # returned when nothing can be parsed (datetimes are immutable)
+
 def _parse_with_date_util(date:str) -> tuple[datetime, int]:
     """Tries to parse with dateutil.
 
@@ -701,7 +803,7 @@ def _parse_with_date_util(date:str) -> tuple[datetime, int]:
     Returns:
         tuple[datetime, int]: the parsed date, and the number of useful fields in the parsed date
     """    
-    parsed_date = parse('1-1-0001')
+    parsed_date = _UNPARSED_DATE
     num_fields = 0
     try:
         date = date.strip()
